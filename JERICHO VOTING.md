@@ -77,7 +77,9 @@ in effect and the poll is open. Delivered feedback remains with High Command if
 the voter later changes their vote. Feedback is not shown in public poll results.
 The feedback message omits the voter's identity, but its timing or wording may
 reveal it. Poll storage retains voter IDs and a submission marker for each voter
-who sends feedback; it does not store the feedback text.
+who sends feedback; markers are sorted by ID rather than submission time. It does
+not store the feedback text. Someone monitoring storage changes can still infer
+who submitted feedback, so restrict access to poll storage.
 
 Set governance_poll.feedback_channel_id to a dedicated High Command-only
 channel ID before enabling feedback. Verify Discord permissions for all roles
