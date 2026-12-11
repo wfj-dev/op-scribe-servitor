@@ -18,6 +18,8 @@ from .role_aliases import canonicalize_role_name
 
 
 _POLL_LOCK = asyncio.Lock()
+_POLL_FEEDBACK_IN_FLIGHT: set[tuple[str, str]] = set()
+_POLL_REMINDERS_IN_FLIGHT: set[str] = set()
 _UNSPECIFIED_TARGET_ROLE = "Not specified"
 _ALLOWED_TARGET_ROLE_NAMES = {
     "Bladeguard",
@@ -118,9 +120,9 @@ def _pass_percent() -> float:
 def _poll_duration_hours() -> int:
     cfg = _poll_cfg()
     try:
-        return int(cfg.get("duration_hours", 24) or 24)
+        return int(cfg.get("duration_hours", 168) or 168)
     except Exception:
-        return 24
+        return 168
 
 
 def _load_polls_state() -> dict:
@@ -582,6 +584,51 @@ class GovernancePollView(discord.ui.View):
         self.add_item(GovernanceDeletePollButton(poll_id))
 
 
+class GovernanceNayReasonModal(discord.ui.Modal, title="Optional No Vote Feedback"):
+    reason = discord.ui.TextInput(
+        label="Reason for your No vote",
+        style=discord.TextStyle.paragraph,
+        max_length=1200,
+        required=True,
+    )
+
+    def __init__(self, poll_id: str):
+        super().__init__(timeout=300)
+        self.poll_id = poll_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _submit_nay_reason(interaction, self.poll_id, str(self.reason.value))
+
+
+class GovernanceNayReasonButton(discord.ui.Button):
+    def __init__(self, poll_id: str):
+        super().__init__(label="Add optional feedback", style=discord.ButtonStyle.secondary)
+        self.poll_id = poll_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(GovernanceNayReasonModal(self.poll_id))
+
+
+class GovernanceNayReasonView(discord.ui.View):
+    def __init__(self, poll_id: str):
+        super().__init__(timeout=300)
+        self.add_item(GovernanceNayReasonButton(poll_id))
+
+
+def _poll_role_mentions(guild: discord.Guild, target_role: str) -> tuple[str, list[discord.Role]]:
+    roles = getattr(guild, "roles", []) or []
+    watch_command_role = discord.utils.get(roles, name="Watch Command")
+    mention = watch_command_role.mention if watch_command_role is not None else "@Watch Command"
+    mention_roles = [watch_command_role] if watch_command_role is not None else []
+    if _canonicalize_rank_name(target_role) == "bladeguard":
+        bladeguard_role = next((role for role in roles
+                                if _canonicalize_rank_name(role.name) == "bladeguard"), None)
+        if bladeguard_role is not None:
+            mention = f"{mention} {bladeguard_role.mention}"
+            mention_roles.append(bladeguard_role)
+    return mention, mention_roles
+
+
 async def _refresh_active_poll_message(guild: discord.Guild, poll: dict) -> None:
     channel = guild.get_channel(int(poll.get("channel_id") or 0))
     if channel is None or not hasattr(channel, "fetch_message"):
@@ -642,6 +689,38 @@ async def _close_poll(guild: discord.Guild, poll: dict) -> None:
         pass
 
 
+async def _send_due_poll_reminder(guild: discord.Guild, poll: dict, now: datetime) -> bool:
+    sent = poll.get("reminders_sent")
+    if not isinstance(sent, list) or not poll.get("message_id"):
+        return False
+    expires_at = _parse_iso(poll.get("expires_at"))
+    if now >= expires_at:
+        return False
+    due = [hours for hours in (23, 12)
+           if hours not in sent and now >= expires_at - timedelta(hours=hours)]
+    if not due:
+        return False
+    channel_id = int(poll.get("channel_id") or 0)
+    channel = guild.get_channel(channel_id)
+    if channel is None:
+        return False
+    hours = min(due)
+    mention, mention_roles = _poll_role_mentions(guild, str(poll.get("target_role") or ""))
+    message_url = f"https://discord.com/channels/{guild.id}/{channel_id}/{poll['message_id']}"
+    try:
+        await channel.send(
+            content=(f"{mention} Governance vote **{poll.get('title', 'Untitled Vote')}** "
+                     f"closes <t:{int(expires_at.timestamp())}:R>.\n{message_url}"),
+            allowed_mentions=discord.AllowedMentions(users=False, roles=mention_roles, everyone=False),
+        )
+    except Exception as exc:
+        if _g.logger:
+            _g.logger.warning(f"poll_ops: {hours}-hour reminder failed for {poll.get('poll_id')}: {exc}")
+        return False
+    sent.extend(due)
+    return True
+
+
 async def _close_expired_polls() -> None:
     guild = _b("_resolve_notification_guild")()
     if guild is None:
@@ -649,15 +728,18 @@ async def _close_expired_polls() -> None:
 
     now = datetime.now(timezone.utc)
     to_close: list[str] = []
+    to_remind: list[str] = []
     async with _POLL_LOCK:
         state = _load_polls_state()
         polls = state.get("polls") or {}
         for poll_id, poll in polls.items():
-            if str(poll.get("status") or "open") != "open":
+            if not isinstance(poll, dict) or str(poll.get("status") or "open") != "open":
                 continue
             expires_at = _parse_iso(poll.get("expires_at"))
             if now >= expires_at:
                 to_close.append(poll_id)
+            elif isinstance(poll.get("reminders_sent"), list):
+                to_remind.append(poll_id)
 
         for poll_id in to_close:
             poll = polls.get(poll_id)
@@ -669,6 +751,29 @@ async def _close_expired_polls() -> None:
         if to_close:
             state["polls"] = polls
             _save_polls_state(state)
+
+    for poll_id in to_remind:
+        async with _POLL_LOCK:
+            state = _load_polls_state()
+            poll = (state.get("polls") or {}).get(poll_id)
+            if (not isinstance(poll, dict) or str(poll.get("status") or "open") != "open"
+                    or poll_id in _POLL_REMINDERS_IN_FLIGHT):
+                continue
+            _POLL_REMINDERS_IN_FLIGHT.add(poll_id)
+        try:
+            if not await _send_due_poll_reminder(guild, poll, datetime.now(timezone.utc)):
+                continue
+            async with _POLL_LOCK:
+                state = _load_polls_state()
+                stored = (state.get("polls") or {}).get(poll_id)
+                if (isinstance(stored, dict) and str(stored.get("status") or "open") == "open"
+                        and stored.get("message_id") == poll.get("message_id")
+                        and isinstance(stored.get("reminders_sent"), list)):
+                    stored["reminders_sent"] = sorted(set(stored["reminders_sent"]) | set(poll["reminders_sent"]), reverse=True)
+                    state["polls"][poll_id] = stored
+                    _save_polls_state(state)
+        finally:
+            _POLL_REMINDERS_IN_FLIGHT.discard(poll_id)
 
 
 @tasks.loop(minutes=2)
@@ -683,7 +788,16 @@ async def _governance_poll_expiry_loop():
 async def register_persistent_views() -> None:
     """Register persistent governance poll views for open polls."""
     try:
-        state = _load_polls_state()
+        async with _POLL_LOCK:
+            state = _load_polls_state()
+            changed = False
+            for poll in (state.get("polls") or {}).values():
+                submitted = poll.get("nay_feedback_submitted") if isinstance(poll, dict) else None
+                if isinstance(submitted, list) and submitted != sorted(submitted):
+                    poll["nay_feedback_submitted"] = sorted(submitted)
+                    changed = True
+            if changed:
+                _save_polls_state(state)
         registered = 0
         for poll in (state.get("polls") or {}).values():
             if str(poll.get("status") or "open") != "open":
@@ -758,7 +872,88 @@ async def _handle_vote(interaction: discord.Interaction, poll_id: str, option: s
         _save_polls_state(state)
 
     await _refresh_active_poll_message(guild, poll)
-    await interaction.response.send_message(f"Vote recorded as **{option.upper()}**.", ephemeral=True)
+    if option == "nay":
+        await interaction.response.send_message(
+            "Vote recorded as **NAY**. You may optionally send feedback to High Command. "
+            "Feedback remains with High Command if you change your vote. "
+            "Your identity is not included, but timing or your words may identify you.",
+            ephemeral=True,
+            view=GovernanceNayReasonView(poll_id),
+        )
+    else:
+        await interaction.response.send_message(f"Vote recorded as **{option.upper()}**.", ephemeral=True)
+
+
+async def _submit_nay_reason(interaction: discord.Interaction, poll_id: str, reason: str) -> None:
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    user_id = str(getattr(interaction.user, "id", ""))
+    reason = reason.strip()
+    if guild is None or not reason:
+        await interaction.followup.send("Feedback must contain a reason and be sent from the server.", ephemeral=True)
+        return
+
+    async with _POLL_LOCK:
+        state = _load_polls_state()
+        poll = (state.get("polls") or {}).get(poll_id)
+        if (not isinstance(poll, dict) or str(poll.get("status") or "open") != "open"
+                or datetime.now(timezone.utc) >= _parse_iso(poll.get("expires_at"))):
+            await interaction.followup.send("This poll is no longer open.", ephemeral=True)
+            return
+        if (user_id not in {str(uid) for uid in (poll.get("electorate_ids") or [])}
+                or user_id not in {str(uid) for uid in ((poll.get("votes") or {}).get("nay") or [])}):
+            await interaction.followup.send("You must have a current No vote to submit feedback.", ephemeral=True)
+            return
+        submitted = poll.setdefault("nay_feedback_submitted", [])
+        if user_id in submitted:
+            await interaction.followup.send("You have already submitted feedback for this poll.", ephemeral=True)
+            return
+        submission_key = (poll_id, user_id)
+        if submission_key in _POLL_FEEDBACK_IN_FLIGHT:
+            await interaction.followup.send("Your feedback is already being sent.", ephemeral=True)
+            return
+        try:
+            channel_id = int(_poll_cfg().get("feedback_channel_id") or 0)
+        except (TypeError, ValueError):
+            channel_id = 0
+        channel = guild.get_channel(channel_id) if channel_id else None
+        try:
+            is_private = (channel is not None and channel_id != int(poll.get("channel_id") or 0)
+                          and not channel.permissions_for(guild.default_role).view_channel)
+        except (AttributeError, TypeError, ValueError):
+            is_private = False
+        if not is_private:
+            await interaction.followup.send(
+                "The private High Command feedback channel is unavailable. Please contact an administrator and try again.",
+                ephemeral=True,
+            )
+            return
+        content = (f"Anonymous No-vote feedback for **{poll.get('title', 'Untitled Vote')}** "
+                   f"(`{poll_id}`), candidate <@{poll.get('subject_user_id')}>:\n{reason}")
+        _POLL_FEEDBACK_IN_FLIGHT.add(submission_key)
+
+    try:
+        try:
+            await channel.send(
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:
+            await interaction.followup.send("Feedback could not be delivered. Please try again.", ephemeral=True)
+            return
+        async with _POLL_LOCK:
+            state = _load_polls_state()
+            poll = (state.get("polls") or {}).get(poll_id)
+            if isinstance(poll, dict):
+                submitted = poll.setdefault("nay_feedback_submitted", [])
+                submitted.append(user_id)
+                submitted.sort()
+                state["polls"][poll_id] = poll
+                _save_polls_state(state)
+    finally:
+        _POLL_FEEDBACK_IN_FLIGHT.discard(submission_key)
+
+    await interaction.followup.send("Your feedback was sent to High Command.", ephemeral=True)
 
 
 async def _handle_delete_poll(interaction: discord.Interaction, poll_id: str) -> None:
@@ -902,6 +1097,7 @@ async def generate_poll(
             "created_by": str(getattr(interaction.user, "id", "")),
             "created_at": now.isoformat(),
             "expires_at": expires_at.isoformat(),
+            "reminders_sent": [],
             "channel_id": _poll_channel_id(),
             "message_id": None,
         }
@@ -924,20 +1120,14 @@ async def generate_poll(
 
     embed = _build_active_poll_embed(poll)
     view = GovernancePollView(poll_id)
-    watch_command_role = discord.utils.get(getattr(guild, "roles", []) or [], name="Watch Command")
-    mention = watch_command_role.mention if watch_command_role is not None else "@Watch Command"
-    if _canonicalize_rank_name(clean_target) == "bladeguard":
-        bladeguard_role = next((role for role in getattr(guild, "roles", [])
-                                if _canonicalize_rank_name(role.name) == "bladeguard"), None)
-        if bladeguard_role is not None:
-            mention = f"{mention} {bladeguard_role.mention}"
+    mention, mention_roles = _poll_role_mentions(guild, clean_target)
 
     try:
         msg = await poll_channel.send(
             content=f"{mention} Governance vote opened.",
             embed=embed,
             view=view,
-            allowed_mentions=discord.AllowedMentions(users=False, roles=True, everyone=False),
+            allowed_mentions=discord.AllowedMentions(users=False, roles=mention_roles, everyone=False),
         )
     except Exception as exc:
         await interaction.response.send_message(f"Failed to create poll: {exc}", ephemeral=True)

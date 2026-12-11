@@ -62,3 +62,29 @@ grant roles or register an Equerry; staff enact and record the appointment.
 Vote identities and per-option totals stay hidden while the poll is open.
 The final result shows aggregate ballot counts and weighted shares, not names
 or separate destination/High Command approval splits.
+
+8. Duration, reminders, and feedback:
+New votes remain open for seven days by default. Existing votes retain their
+original deadlines. The poll channel receives the same role pings as the opening
+announcement 23 and 12 hours before the deadline. The bot checks every two
+minutes; after downtime, it sends only the latest missed reminder while the vote
+is still open. Existing polls created before reminders were added do not receive
+these reminders.
+
+A No vote is recorded immediately. The voter may optionally use the private
+feedback button to send one reason to High Command while their No vote remains
+in effect and the poll is open. Delivered feedback remains with High Command if
+the voter later changes their vote. Feedback is not shown in public poll results.
+The feedback message omits the voter's identity, but its timing or wording may
+reveal it. Poll storage retains voter IDs and a submission marker for each voter
+who sends feedback; markers are sorted by ID rather than submission time. It does
+not store the feedback text. Someone monitoring storage changes can still infer
+who submitted feedback, so restrict access to poll storage.
+
+Set governance_poll.feedback_channel_id to a dedicated High Command-only
+channel ID before enabling feedback. Verify Discord permissions for all roles
+and members with access and ensure the bot can view and send messages there.
+The bot rejects the poll channel and channels visible to @everyone; this check
+does not verify that all other access is limited to High Command. Feedback is
+not delivered until a suitable channel is configured. A failed delivery can be
+retried, without affecting the vote.

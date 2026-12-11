@@ -161,6 +161,185 @@ _g.bot = _import_bot
 _g.CONFIG = _import_config
 
 
+def test_poll_duration_defaults_to_one_week_and_allows_overrides(monkeypatch):
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {}})
+    assert po._poll_duration_hours() == 168
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"duration_hours": 24}})
+    assert po._poll_duration_hours() == 24
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"duration_hours": "invalid"}})
+    assert po._poll_duration_hours() == 168
+
+
+def test_reminders_are_due_at_23_and_12_hours_and_not_repeated():
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    channel = _PollCreateChannel()
+    guild = _CreatePollGuild([], [
+        SimpleNamespace(name="Watch Command", id=1, mention="<@&1>"),
+        SimpleNamespace(name="Bladeguard", id=2, mention="<@&2>"),
+    ], channel, 123)
+    guild.id = 456
+    poll = {
+        "poll_id": "gov-1", "title": "Promotion <@&999>", "target_role": "Bladeguard",
+        "expires_at": (now + timedelta(hours=24)).isoformat(),
+        "channel_id": 123, "message_id": 789, "reminders_sent": [],
+    }
+
+    assert not asyncio.run(po._send_due_poll_reminder(guild, poll, now))
+    assert asyncio.run(po._send_due_poll_reminder(guild, poll, now + timedelta(hours=1)))
+    assert not asyncio.run(po._send_due_poll_reminder(guild, poll, now + timedelta(hours=1)))
+    assert asyncio.run(po._send_due_poll_reminder(guild, poll, now + timedelta(hours=12)))
+    assert poll["reminders_sent"] == [23, 12]
+    assert len(channel.messages) == 2
+    assert "<@&1> <@&2>" in channel.messages[0]["content"]
+    assert "https://discord.com/channels/456/123/789" in channel.messages[0]["content"]
+    assert channel.messages[0]["allowed_mentions"].to_dict()["roles"] == [1, 2]
+
+
+def test_reminder_catchup_legacy_and_failure():
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    channel = _PollCreateChannel()
+    guild = _CreatePollGuild([], [], channel, 123)
+    guild.id = 456
+    poll = {"expires_at": (now + timedelta(hours=11)).isoformat(),
+            "channel_id": 123, "message_id": 789, "reminders_sent": []}
+    assert asyncio.run(po._send_due_poll_reminder(guild, poll, now))
+    assert poll["reminders_sent"] == [23, 12]
+    assert len(channel.messages) == 1
+    legacy = {key: value for key, value in poll.items() if key != "reminders_sent"}
+    assert not asyncio.run(po._send_due_poll_reminder(guild, legacy, now))
+    poll["reminders_sent"] = []
+
+    async def fail_send(**kwargs):
+        raise RuntimeError("delivery failed")
+
+    channel.send = fail_send
+    assert not asyncio.run(po._send_due_poll_reminder(guild, poll, now))
+    assert poll["reminders_sent"] == []
+    assert not asyncio.run(po._send_due_poll_reminder(guild, poll, now + timedelta(hours=11)))
+
+
+def test_reminder_markers_are_saved_and_expired_polls_are_closed(monkeypatch):
+    import asyncio
+    import copy
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    channel = _PollCreateChannel()
+    guild = _CreatePollGuild([], [], channel, 123)
+    guild.id = 456
+    base = {"title": "Promotion", "expires_at": (now + timedelta(hours=11)).isoformat(),
+            "channel_id": 123, "message_id": 789, "status": "open"}
+    saved = [{"polls": {
+        "new": {**base, "poll_id": "new", "reminders_sent": []},
+        "legacy": {**base, "poll_id": "legacy"},
+        "closed": {**base, "poll_id": "closed", "status": "closed", "reminders_sent": []},
+        "expired": {**base, "poll_id": "expired", "expires_at": (now - timedelta(seconds=1)).isoformat(),
+                    "reminders_sent": []},
+    }}]
+    original_b = po._b
+    monkeypatch.setattr(po, "_b", lambda name: (lambda: guild) if name == "_resolve_notification_guild" else original_b(name))
+    monkeypatch.setattr(po, "_load_polls_state", lambda: copy.deepcopy(saved[0]))
+    monkeypatch.setattr(po, "_save_polls_state", lambda state: saved.__setitem__(0, copy.deepcopy(state)))
+
+    async def close_poll(_guild, poll):
+        poll["status"] = "closed"
+
+    monkeypatch.setattr(po, "_close_poll", close_poll)
+    asyncio.run(po._close_expired_polls())
+    asyncio.run(po._close_expired_polls())
+    assert len(channel.messages) == 1
+    assert saved[0]["polls"]["new"]["reminders_sent"] == [23, 12]
+    assert "reminders_sent" not in saved[0]["polls"]["legacy"]
+    assert saved[0]["polls"]["closed"]["reminders_sent"] == []
+    assert saved[0]["polls"]["expired"]["status"] == "closed"
+
+
+def test_slow_reminder_does_not_block_votes_or_repeat(monkeypatch):
+    import asyncio
+    import copy
+    from datetime import datetime, timedelta, timezone
+
+    poll = _feedback_poll()
+    poll.update({"expires_at": (datetime.now(timezone.utc) + timedelta(hours=11)).isoformat(),
+                 "message_id": 789, "reminders_sent": []})
+    saved = [{"polls": {"gov-0001": poll}}]
+    monkeypatch.setattr(po, "_load_polls_state", lambda: copy.deepcopy(saved[0]))
+    monkeypatch.setattr(po, "_save_polls_state", lambda state: saved.__setitem__(0, copy.deepcopy(state)))
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowChannel(_PollCreateChannel):
+            async def send(self, **kwargs):
+                entered.set()
+                await release.wait()
+                return await super().send(**kwargs)
+
+        channel = SlowChannel()
+        guild = _CreatePollGuild([], [], channel, 123)
+        guild.id = 456
+        original_b = po._b
+        monkeypatch.setattr(po, "_b", lambda name: (lambda: guild) if name == "_resolve_notification_guild" else original_b(name))
+        task = asyncio.create_task(po._close_expired_polls())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(po._handle_vote(_InteractionWithGuild(999111, guild), "gov-0001", "yay"), 1)
+            await asyncio.wait_for(po._close_expired_polls(), 1)
+        finally:
+            release.set()
+            await task
+        assert saved[0]["polls"]["gov-0001"]["votes"]["yay"] == ["999111"]
+        assert saved[0]["polls"]["gov-0001"]["reminders_sent"] == [23, 12]
+        assert len(channel.messages) == 1
+
+    asyncio.run(run())
+
+
+def test_reminder_delivery_does_not_restore_deleted_poll(monkeypatch):
+    import asyncio
+    import copy
+    from datetime import datetime, timedelta, timezone
+
+    poll = _feedback_poll()
+    poll.update({"expires_at": (datetime.now(timezone.utc) + timedelta(hours=11)).isoformat(),
+                 "message_id": 789, "reminders_sent": []})
+    saved = [{"polls": {"gov-0001": poll}}]
+    monkeypatch.setattr(po, "_load_polls_state", lambda: copy.deepcopy(saved[0]))
+    monkeypatch.setattr(po, "_save_polls_state", lambda state: saved.__setitem__(0, copy.deepcopy(state)))
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowChannel(_PollCreateChannel):
+            async def send(self, **kwargs):
+                entered.set()
+                await release.wait()
+                return await super().send(**kwargs)
+
+        guild = _CreatePollGuild([], [], SlowChannel(), 123)
+        guild.id = 456
+        original_b = po._b
+        monkeypatch.setattr(po, "_b", lambda name: (lambda: guild) if name == "_resolve_notification_guild" else original_b(name))
+        task = asyncio.create_task(po._close_expired_polls())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            saved[0]["polls"].pop("gov-0001")
+        finally:
+            release.set()
+            await task
+        assert "gov-0001" not in saved[0]["polls"]
+
+    asyncio.run(run())
+
+
 @pytest.fixture(autouse=True)
 def _restore_bot_globals():
     original_bot = _g.bot
@@ -365,8 +544,24 @@ def test_final_embed_uses_anonymous_vote_breakdown():
 class _Response:
     def __init__(self):
         self.messages = []
+        self.deferred = False
+        self.modal = None
 
-    async def send_message(self, content, ephemeral=False):
+    async def send_message(self, content, ephemeral=False, **kwargs):
+        self.messages.append({"content": content, "ephemeral": ephemeral, **kwargs})
+
+    async def defer(self, ephemeral=False):
+        self.deferred = ephemeral
+
+    async def send_modal(self, modal):
+        self.modal = modal
+
+
+class _Followup:
+    def __init__(self):
+        self.messages = []
+
+    async def send(self, content, ephemeral=False):
         self.messages.append({"content": content, "ephemeral": ephemeral})
 
 
@@ -382,6 +577,216 @@ class _InteractionWithGuild:
         self.guild = guild
         self.user = SimpleNamespace(id=user_id)
         self.response = _Response()
+        self.followup = _Followup()
+
+
+class _FeedbackChannel(_PollCreateChannel):
+    def __init__(self, *, public=False, fail=False):
+        super().__init__()
+        self.public = public
+        self.fail = fail
+
+    def permissions_for(self, role):
+        return SimpleNamespace(view_channel=self.public)
+
+    async def send(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("delivery failed")
+        return await super().send(**kwargs)
+
+
+def _feedback_poll():
+    return {
+        "poll_id": "gov-0001", "title": "Promotion vote", "status": "open",
+        "expires_at": "2099-01-01T00:00:00+00:00", "subject_user_id": "22",
+        "electorate_ids": ["999111"], "votes": {"yay": [], "nay": []},
+        "channel_id": 123,
+    }
+
+
+def test_nay_vote_is_recorded_before_optional_feedback(monkeypatch):
+    import asyncio
+
+    poll = _feedback_poll()
+    state = {"polls": {"gov-0001": poll}}
+    guild = _GuildWithChannels({})
+    interaction = _InteractionWithGuild(999111, guild)
+    monkeypatch.setattr(po, "_load_polls_state", lambda: state)
+    monkeypatch.setattr(po, "_save_polls_state", lambda _state: None)
+
+    async def run():
+        await po._handle_vote(interaction, "gov-0001", "nay")
+        assert poll["votes"]["nay"] == ["999111"]
+        response = interaction.response.messages[0]
+        assert response["ephemeral"] is True
+        assert "optionally" in response["content"]
+        await response["view"].children[0].callback(interaction)
+        assert isinstance(interaction.response.modal, po.GovernanceNayReasonModal)
+
+    asyncio.run(run())
+
+
+def test_nay_feedback_is_private_and_cannot_be_submitted_twice(monkeypatch):
+    import asyncio
+
+    channel = _FeedbackChannel()
+    guild = _GuildWithChannels({456: channel})
+    guild.default_role = object()
+    interaction = _InteractionWithGuild(999111, guild)
+    poll = _feedback_poll()
+    poll["votes"]["nay"] = ["999111"]
+    state = {"polls": {"gov-0001": poll}}
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"feedback_channel_id": 456}})
+    monkeypatch.setattr(po, "_load_polls_state", lambda: state)
+    monkeypatch.setattr(po, "_save_polls_state", lambda _state: None)
+
+    asyncio.run(po._submit_nay_reason(interaction, "gov-0001", "Concern @everyone"))
+    assert interaction.response.deferred
+    assert interaction.followup.messages[-1]["content"] == "Your feedback was sent to High Command."
+    assert len(channel.messages) == 1
+    assert "999111" not in channel.messages[0]["content"]
+    assert "<@22>" in channel.messages[0]["content"]
+    assert channel.messages[0]["allowed_mentions"].everyone is False
+    assert channel.messages[0]["allowed_mentions"].users is False
+    assert "Concern" not in str(state)
+    asyncio.run(po._submit_nay_reason(interaction, "gov-0001", "Another reason"))
+    assert len(channel.messages) == 1
+    assert "already submitted" in interaction.followup.messages[-1]["content"]
+
+
+def test_nay_feedback_markers_do_not_preserve_submission_order(monkeypatch):
+    import asyncio
+
+    channel = _FeedbackChannel()
+    guild = _GuildWithChannels({456: channel})
+    guild.default_role = object()
+    poll = _feedback_poll()
+    poll["electorate_ids"] = ["2", "1"]
+    poll["votes"]["nay"] = ["2", "1"]
+    state = {"polls": {"gov-0001": poll}}
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"feedback_channel_id": 456}})
+    monkeypatch.setattr(po, "_load_polls_state", lambda: state)
+    monkeypatch.setattr(po, "_save_polls_state", lambda _state: None)
+
+    async def submit():
+        await po._submit_nay_reason(_InteractionWithGuild(2, guild), "gov-0001", "First")
+        await po._submit_nay_reason(_InteractionWithGuild(1, guild), "gov-0001", "Second")
+
+    asyncio.run(submit())
+    assert poll["nay_feedback_submitted"] == ["1", "2"]
+    assert "First" in channel.messages[0]["content"]
+    assert "Second" in channel.messages[1]["content"]
+
+
+def test_registration_sorts_existing_feedback_markers(monkeypatch):
+    import asyncio
+    import copy
+
+    saved = [{"polls": {"gov-0001": {"status": "closed", "nay_feedback_submitted": ["2", "1"]}}}]
+    monkeypatch.setattr(po, "_load_polls_state", lambda: copy.deepcopy(saved[0]))
+    monkeypatch.setattr(po, "_save_polls_state", lambda state: saved.__setitem__(0, copy.deepcopy(state)))
+    asyncio.run(po.register_persistent_views())
+    assert saved[0]["polls"]["gov-0001"]["nay_feedback_submitted"] == ["1", "2"]
+
+
+def test_slow_feedback_does_not_block_votes_or_allow_duplicate_submission(monkeypatch):
+    import asyncio
+    import copy
+
+    poll = _feedback_poll()
+    poll["electorate_ids"].append("777")
+    poll["votes"]["nay"] = ["999111"]
+    saved = [{"polls": {"gov-0001": poll}}]
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"feedback_channel_id": 456}})
+    monkeypatch.setattr(po, "_load_polls_state", lambda: copy.deepcopy(saved[0]))
+    monkeypatch.setattr(po, "_save_polls_state", lambda state: saved.__setitem__(0, copy.deepcopy(state)))
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowChannel(_FeedbackChannel):
+            async def send(self, **kwargs):
+                entered.set()
+                await release.wait()
+                return await super().send(**kwargs)
+
+        channel = SlowChannel()
+        guild = _GuildWithChannels({456: channel})
+        guild.default_role = object()
+        first = _InteractionWithGuild(999111, guild)
+        duplicate = _InteractionWithGuild(999111, guild)
+        vote = _InteractionWithGuild(777, guild)
+        task = asyncio.create_task(po._submit_nay_reason(first, "gov-0001", "Concern"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(po._handle_vote(vote, "gov-0001", "yay"), 1)
+            await asyncio.wait_for(po._submit_nay_reason(duplicate, "gov-0001", "Duplicate"), 1)
+            assert "already being sent" in duplicate.followup.messages[-1]["content"]
+        finally:
+            release.set()
+            await task
+        assert saved[0]["polls"]["gov-0001"]["votes"]["yay"] == ["777"]
+        assert saved[0]["polls"]["gov-0001"]["nay_feedback_submitted"] == ["999111"]
+        assert len(channel.messages) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("problem", ["missing", "public", "same_channel", "send_failure"])
+def test_nay_feedback_channel_failure_can_be_retried(monkeypatch, problem):
+    import asyncio
+
+    channel = _FeedbackChannel(public=problem == "public", fail=problem == "send_failure")
+    channel_id = 123 if problem == "same_channel" else 456
+    guild = _GuildWithChannels({channel_id: channel})
+    guild.default_role = object()
+    interaction = _InteractionWithGuild(999111, guild)
+    poll = _feedback_poll()
+    poll["votes"]["nay"] = ["999111"]
+    state = {"polls": {"gov-0001": poll}}
+    config = {"feedback_channel_id": None if problem == "missing" else channel_id}
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": config})
+    monkeypatch.setattr(po, "_load_polls_state", lambda: state)
+    monkeypatch.setattr(po, "_save_polls_state", lambda _state: None)
+
+    asyncio.run(po._submit_nay_reason(interaction, "gov-0001", "Concern"))
+    assert not poll.get("nay_feedback_submitted")
+    assert not channel.messages
+    assert "feedback" in interaction.followup.messages[-1]["content"].lower()
+    private_channel = _FeedbackChannel()
+    guild._channel_map[456] = private_channel
+    config["feedback_channel_id"] = 456
+    asyncio.run(po._submit_nay_reason(interaction, "gov-0001", "Concern"))
+    assert len(private_channel.messages) == 1
+
+
+@pytest.mark.parametrize("problem", ["closed", "expired", "changed_vote", "ineligible", "missing", "blank"])
+def test_nay_feedback_requires_an_open_poll_and_current_eligible_nay(monkeypatch, problem):
+    import asyncio
+
+    channel = _FeedbackChannel()
+    guild = _GuildWithChannels({456: channel})
+    guild.default_role = object()
+    interaction = _InteractionWithGuild(999111, guild)
+    poll = _feedback_poll()
+    poll["votes"]["nay"] = ["999111"]
+    if problem == "closed":
+        poll["status"] = "closed"
+    elif problem == "expired":
+        poll["expires_at"] = "2000-01-01T00:00:00+00:00"
+    elif problem == "changed_vote":
+        poll["votes"] = {"yay": ["999111"], "nay": []}
+    elif problem == "ineligible":
+        poll["electorate_ids"] = []
+    state = {"polls": {} if problem == "missing" else {"gov-0001": poll}}
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"feedback_channel_id": 456}})
+    monkeypatch.setattr(po, "_load_polls_state", lambda: state)
+    monkeypatch.setattr(po, "_save_polls_state", lambda _state: None)
+
+    asyncio.run(po._submit_nay_reason(interaction, "gov-0001", " " if problem == "blank" else "Concern"))
+    assert not channel.messages
+    assert interaction.followup.messages[-1]["ephemeral"] is True
 
 
 def test_subject_is_explicitly_told_they_are_recused(monkeypatch):
@@ -562,6 +967,8 @@ def test_generate_poll_without_target_role_is_rejected(monkeypatch):
 
 
 def test_generate_poll_blade_master_target_also_uses_universal_threshold(monkeypatch):
+    from datetime import datetime, timedelta
+
     channel_id = po.GOVERNANCE_POLL_CHANNEL_ID
     channel = _PollCreateChannel()
     guild = _CreatePollGuild(
@@ -576,6 +983,7 @@ def test_generate_poll_blade_master_target_also_uses_universal_threshold(monkeyp
     monkeypatch.setattr(po, "_load_polls_state", lambda: state)
     monkeypatch.setattr(po, "_save_polls_state", lambda _state: None)
     monkeypatch.setattr(po._g.bot, "add_view", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(_g, "CONFIG", {"governance_poll": {"duration_hours": 168}})
 
     import asyncio
     generate_poll = getattr(po.generate_poll, "callback", po.generate_poll)
@@ -591,6 +999,8 @@ def test_generate_poll_blade_master_target_also_uses_universal_threshold(monkeyp
     poll = state["polls"]["gov-0001"]
     assert poll["pass_threshold"] == pytest.approx(0.80)
     assert poll["target_role"] == "Blademaster"
+    assert datetime.fromisoformat(poll["expires_at"]) - datetime.fromisoformat(poll["created_at"]) == timedelta(days=7)
+    assert poll["reminders_sent"] == []
 
 
 def test_generate_poll_rejects_non_role_target(monkeypatch):
